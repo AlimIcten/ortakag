@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=OrtakAğ
+GenericName=Ortak Ağ ve Captive Portal Yardımcısı
+Comment=CachyOS / Linux üzerinde halka açık Wi-Fi ve captive portal ağlarına sorunsuz bağlanın
+Exec=ortakag
+Icon=ortakag
+Terminal=false
+Categories=Network;System;Qt;KDE;
+Keywords=wifi;captive;portal;hotspot;internet;dns;network;
+StartupNotify=true
+StartupWMClass=ortakag

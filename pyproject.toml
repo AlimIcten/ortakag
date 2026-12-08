@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ortakag"
+version = "0.1.0"
+description = "CachyOS / Linux Halka Açık Wi-Fi ve Captive Portal Yardımcısı"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.optional-dependencies]
+gui = ["PySide6>=6.6"]
+
+[project.scripts]
+ortakag = "ortakag.main:main"
+
+[tool.setuptools.packages.find]
+include = ["ortakag*"]
