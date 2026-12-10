@@ -6,6 +6,7 @@
 *Linux / CachyOS public Wi-Fi and captive portal helper with a local DHCP-DNS proxy and Qt6 tray app.*
 
 [![CI](https://github.com/AlimIcten/ortakag/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/AlimIcten/ortakag/actions/workflows/ci.yml)
+[![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
 ![Python](https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white)
 ![Qt6](https://img.shields.io/badge/PySide6-Qt6-41CD52?logo=qt&logoColor=white)
 ![Linux](https://img.shields.io/badge/Linux-Arch%20%C2%B7%20CachyOS%20%C2%B7%20KDE%20Plasma%206-1793D1?logo=archlinux&logoColor=white)
@@ -78,7 +79,7 @@ uninstall.sh      Kaldırma betiği
 
 - **Katkı:** [CONTRIBUTING.md](CONTRIBUTING.md) ve [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)
 - **Güvenlik:** Açıkları herkese açık issue olarak bildirmeyin; [SECURITY.md](SECURITY.md) dosyasına bakın.
-- **Lisans:** Henüz belirlenmedi. Bir lisans dosyası eklenene kadar tüm hakları saklıdır.
+- **Lisans:** [GNU General Public License v3.0](LICENSE)
 - **İletişim:** [@AlimIcten](https://github.com/AlimIcten)
 
 ---
@@ -113,5 +114,5 @@ python3 -m unittest discover -s tests -v
 
 - **Contributing:** [CONTRIBUTING.md](CONTRIBUTING.md) · [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)
 - **Security:** See [SECURITY.md](SECURITY.md) (do not report vulnerabilities in public issues).
-- **License:** Not yet selected; all rights reserved until a license file is added.
+- **License:** [GNU General Public License v3.0](LICENSE)
 - **Contact:** [@AlimIcten](https://github.com/AlimIcten)
