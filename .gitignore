@@ -12,3 +12,13 @@ venv/
 .env
 .env.*
 backup_state.json
+
+# Secrets & Editor/OS
+.env
+.env.*
+.venv/
+.pytest_cache/
+.idea/
+.vscode/
+*.swp
+.DS_Store

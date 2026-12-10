@@ -1,0 +1,15 @@
+name: Hata bildirimi / Bug report
+description: Bir hatayı bildirin / Report a bug
+labels: ["bug"]
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: Açıklama ve adımlar / Description & steps
+    validations:
+      required: true
+  - type: textarea
+    id: check_output
+    attributes:
+      label: "`ortakag --check` çıktısı (kişisel bilgileri temizleyin / redact personal info)"
+      render: text
