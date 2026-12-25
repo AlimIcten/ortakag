@@ -43,8 +43,21 @@ class TestSystemFixer(unittest.TestCase):
         data = json.loads(self.backup_path.read_text(encoding="utf-8"))
         self.assertEqual(
             data["connections"]["KafeWiFi"],
-            {"ipv4.ignore-auto-dns": "yes", "ipv4.dns": "1.1.1.1 8.8.8.8"},
+            {
+                "ipv4.ignore-auto-dns": "yes",
+                "ipv4.dns": "1.1.1.1 8.8.8.8",
+                "connection.dns-over-tls": "-1",
+                "connection.dnssec": "-1",
+                "ipv4.dns-search": "",
+            },
         )
+        modify_cmd = next(c for c in calls if c[:3] == ["nmcli", "connection", "modify"])
+        self.assertIn("connection.dns-over-tls", modify_cmd)
+        self.assertIn("0", modify_cmd)
+        self.assertIn("connection.dnssec", modify_cmd)
+        self.assertIn("ipv4.dns-search", modify_cmd)
+        self.assertIn("~.", modify_cmd)
+        self.assertTrue(any(c == ["nmcli", "device", "reapply", "wlan0"] for c in calls))
 
         # Geri alma
         calls.clear()
@@ -54,6 +67,77 @@ class TestSystemFixer(unittest.TestCase):
         self.assertTrue(restore_res.ok)
         self.assertFalse(self.fixer.has_pending_backups())
         self.assertTrue(any("modify" in c and "KafeWiFi" in c for c in calls))
+
+    def test_enable_temp_dhcp_dns_falls_back_to_conn_up_when_reapply_fails(self) -> None:
+        snap = NetworkSnapshot(
+            interface="wlan0",
+            device_type="wifi",
+            connection_name="Uskudar Wifi",
+            dns_over_tls_setting="-1",
+            dnssec_setting="-1",
+            ipv4_dns_search=["example.local"],
+        )
+        calls: list[list[str]] = []
+
+        def fake_run(args: list[str], timeout: float = 5.0):
+            calls.append(args)
+            if args[:3] == ["nmcli", "device", "reapply"]:
+                return 1, "", "reapply not supported"
+            return 0, "", ""
+
+        with patch("ortakag.core.system_fixer.run_cmd", side_effect=fake_run):
+            res = self.fixer.enable_temp_dhcp_dns(snap)
+
+        self.assertTrue(res.ok)
+        self.assertTrue(any(c == ["nmcli", "connection", "up", "id", "Uskudar Wifi"] for c in calls))
+        data = json.loads(self.backup_path.read_text(encoding="utf-8"))
+        self.assertEqual(data["connections"]["Uskudar Wifi"]["ipv4.dns-search"], "example.local")
+
+    def test_nmcli_uses_uuid_selector_when_present_and_id_when_absent(self) -> None:
+        snap_uuid = NetworkSnapshot(
+            interface="wlan0",
+            device_type="wifi",
+            connection_name="-TrickySSID",
+            connection_uuid="1111-2222-uuid",
+            cloned_mac_setting="random",
+            ipv6_method="auto",
+        )
+        calls: list[list[str]] = []
+
+        def fake_run(args: list[str], timeout: float = 5.0):
+            calls.append(args)
+            return 0, "", ""
+
+        with patch("ortakag.core.system_fixer.run_cmd", side_effect=fake_run):
+            self.assertTrue(self.fixer.enable_temp_dhcp_dns(snap_uuid).ok)
+            self.assertTrue(self.fixer.pin_mac_permanent(snap_uuid).ok)
+            self.assertTrue(self.fixer.disable_ipv6_temp(snap_uuid).ok)
+            self.assertTrue(self.fixer.renew_dhcp_connection(snap_uuid).ok)
+
+        self.assertTrue(
+            any(c[:5] == ["nmcli", "connection", "modify", "uuid", "1111-2222-uuid"] for c in calls)
+        )
+        self.assertTrue(
+            any(c == ["nmcli", "connection", "down", "uuid", "1111-2222-uuid"] for c in calls)
+        )
+        self.assertTrue(
+            any(c == ["nmcli", "connection", "up", "uuid", "1111-2222-uuid"] for c in calls)
+        )
+        # Bare connection name hiçbir nmcli connection komutunda doğrudan kullanılmamalı
+        for cmd in calls:
+            if cmd[:2] == ["nmcli", "connection"]:
+                self.assertIn(cmd[3], ("uuid", "id"))
+
+        # Geri alma da kaydedilen uuid'yi kullanmalı
+        calls.clear()
+        with patch("ortakag.core.system_fixer.run_cmd", side_effect=fake_run):
+            self.assertTrue(self.fixer.restore_all_backups().ok)
+        self.assertTrue(
+            any(c[:5] == ["nmcli", "connection", "modify", "uuid", "1111-2222-uuid"] for c in calls)
+        )
+        self.assertTrue(
+            any(c == ["nmcli", "connection", "up", "uuid", "1111-2222-uuid"] for c in calls)
+        )
 
     def test_failed_nmcli_modify_does_not_create_phantom_backup(self) -> None:
         snap = NetworkSnapshot(

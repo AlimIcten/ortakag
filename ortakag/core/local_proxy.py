@@ -8,17 +8,25 @@ DHCP DNS sunucusu üzerinden portal sayfalarına erişmesini sağlar.
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+import html
+import http
 import ipaddress
 import logging
-import select
+import selectors
 import socket
 import threading
+import time
 import urllib.parse
 from typing import Callable
 
 from ortakag.core.dns_client import is_ip_literal, resolve_with_dhcp_dns
 
 logger = logging.getLogger("ortakag.proxy")
+
+_DNS_CACHE_TTL_SECS = 45.0
+_DNS_CACHE_MAX_ENTRIES = 256
+_MAX_PROXY_WORKERS = 32
 
 _HOP_BY_HOP_HEADERS = {
     "proxy-connection",
@@ -34,11 +42,16 @@ _HOP_BY_HOP_HEADERS = {
 
 def _is_loopback_target(host: str) -> bool:
     cleaned = host.strip().lower().strip("[]")
-    if cleaned in ("localhost", "localhost.localdomain"):
+    if cleaned.rstrip(".") in ("localhost", "localhost.localdomain"):
         return True
     try:
         ip = ipaddress.ip_address(cleaned)
-        return ip.is_loopback
+        if ip.is_loopback or ip.is_unspecified:
+            return True
+        mapped = getattr(ip, "ipv4_mapped", None)
+        if mapped is not None and (mapped.is_loopback or mapped.is_unspecified):
+            return True
+        return False
     except ValueError:
         return False
 
@@ -80,15 +93,21 @@ class LocalDhcpDnsProxy:
         use_dhcp_dns: bool = True,
         on_log: Callable[[str], None] | None = None,
         allow_loopback: bool = False,
+        dns_cache_ttl: float = _DNS_CACHE_TTL_SECS,
+        max_workers: int = _MAX_PROXY_WORKERS,
     ) -> None:
         self._lock = threading.Lock()
         self._dns_servers: list[str] = list(dns_servers or [])
         self._use_dhcp_dns: bool = use_dhcp_dns
         self._on_log = on_log
         self._allow_loopback = allow_loopback
+        self._dns_cache_ttl = max(0.0, float(dns_cache_ttl))
+        self._max_workers = max(1, int(max_workers))
+        self._dns_cache: dict[tuple[str, bool], tuple[float, str, str]] = {}
 
         self._server_sock: socket.socket | None = None
         self._accept_thread: threading.Thread | None = None
+        self._executor: ThreadPoolExecutor | None = None
         self._running = False
         self.host = "127.0.0.1"
         self.port = 0
@@ -106,6 +125,7 @@ class LocalDhcpDnsProxy:
     def use_dhcp_dns(self, value: bool) -> None:
         with self._lock:
             self._use_dhcp_dns = bool(value)
+            self._dns_cache.clear()
 
     @property
     def dns_servers(self) -> list[str]:
@@ -115,6 +135,7 @@ class LocalDhcpDnsProxy:
     def update_dns_servers(self, dns_servers: list[str]) -> None:
         with self._lock:
             self._dns_servers = [s.strip() for s in dns_servers if s and s.strip()]
+            self._dns_cache.clear()
 
     def start(self) -> int:
         if self._running and self.port:
@@ -128,6 +149,10 @@ class LocalDhcpDnsProxy:
         self._server_sock = sock
         self.port = sock.getsockname()[1]
         self._running = True
+        self._executor = ThreadPoolExecutor(
+            max_workers=self._max_workers,
+            thread_name_prefix="ortakag-proxy-worker",
+        )
 
         self._accept_thread = threading.Thread(
             target=self._accept_loop,
@@ -149,6 +174,9 @@ class LocalDhcpDnsProxy:
         if self._accept_thread is not None:
             self._accept_thread.join(timeout=2.0)
             self._accept_thread = None
+        if self._executor is not None:
+            self._executor.shutdown(wait=False, cancel_futures=True)
+            self._executor = None
 
     def _log(self, message: str) -> None:
         logger.debug(message)
@@ -168,21 +196,43 @@ class LocalDhcpDnsProxy:
             except OSError:
                 break
 
-            worker = threading.Thread(
-                target=self._handle_client,
-                args=(client_sock,),
-                daemon=True,
-            )
-            worker.start()
+            executor = self._executor
+            if executor is None or not self._running:
+                try:
+                    client_sock.close()
+                except OSError:
+                    pass
+                break
+
+            try:
+                executor.submit(self._handle_client, client_sock)
+            except RuntimeError:
+                try:
+                    client_sock.close()
+                except OSError:
+                    pass
+                break
 
     def _resolve_host(self, host: str) -> tuple[str | None, str]:
         cleaned = host.strip().strip("[]")
         if is_ip_literal(cleaned):
             return cleaned, "direct-ip"
 
+        now = time.monotonic()
         with self._lock:
             use_dhcp = self._use_dhcp_dns
             servers = list(self._dns_servers)
+            cache_key = (cleaned.lower(), use_dhcp)
+            if self._dns_cache_ttl > 0:
+                cached = self._dns_cache.get(cache_key)
+                if cached is not None:
+                    expires_at, cached_ip, cached_src = cached
+                    if expires_at > now:
+                        return cached_ip, cached_src
+                    self._dns_cache.pop(cache_key, None)
+
+        resolved_ip: str | None = None
+        resolved_src = "Adres çözümlenemedi"
 
         if use_dhcp and servers:
             res = resolve_with_dhcp_dns(
@@ -192,16 +242,39 @@ class LocalDhcpDnsProxy:
                 allow_system_fallback=True,
             )
             if res.first_ip:
-                return res.first_ip, res.server_used or "dhcp"
-            return None, res.error or "DNS hatası"
+                resolved_ip = res.first_ip
+                resolved_src = res.server_used or "dhcp"
+            else:
+                return None, res.error or "DNS hatası"
+        else:
+            try:
+                infos = socket.getaddrinfo(cleaned, None, socket.AF_INET, socket.SOCK_STREAM)
+                if infos:
+                    resolved_ip = infos[0][4][0]
+                    resolved_src = "system"
+            except (OSError, UnicodeError) as exc:
+                return None, str(exc)
 
-        try:
-            infos = socket.getaddrinfo(cleaned, None, socket.AF_INET, socket.SOCK_STREAM)
-            if infos:
-                return infos[0][4][0], "system"
-        except OSError as exc:
-            return None, str(exc)
-        return None, "Adres çözümlenemedi"
+        if resolved_ip and self._dns_cache_ttl > 0:
+            expires_at = time.monotonic() + self._dns_cache_ttl
+            with self._lock:
+                # Sunucu listesi veya mod çözümleme sırasında değişmediyse önbelleğe al
+                if self._use_dhcp_dns == use_dhcp and self._dns_servers == servers:
+                    if len(self._dns_cache) >= _DNS_CACHE_MAX_ENTRIES:
+                        cutoff = time.monotonic()
+                        expired_keys = [
+                            k for k, (exp, _ip, _s) in self._dns_cache.items() if exp <= cutoff
+                        ]
+                        for k in expired_keys:
+                            self._dns_cache.pop(k, None)
+                        if len(self._dns_cache) >= _DNS_CACHE_MAX_ENTRIES:
+                            oldest_key = min(self._dns_cache, key=lambda k: self._dns_cache[k][0])
+                            self._dns_cache.pop(oldest_key, None)
+                    self._dns_cache[cache_key] = (expires_at, resolved_ip, resolved_src)
+
+        if resolved_ip:
+            return resolved_ip, resolved_src
+        return None, resolved_src
 
     def _read_http_head(self, sock: socket.socket) -> tuple[bytes, bytes]:
         sock.settimeout(10.0)
@@ -392,49 +465,67 @@ class LocalDhcpDnsProxy:
     def _relay_bidirectional(self, client_sock: socket.socket, upstream: socket.socket) -> None:
         client_sock.setblocking(False)
         upstream.setblocking(False)
-        sockets = [client_sock, upstream]
+        sel = selectors.DefaultSelector()
+        try:
+            sel.register(client_sock, selectors.EVENT_READ, data=upstream)
+            sel.register(upstream, selectors.EVENT_READ, data=client_sock)
+            idle_deadline = time.monotonic() + 60.0
 
-        while self._running and sockets:
-            try:
-                readable, _, exceptional = select.select(sockets, [], sockets, 60.0)
-            except (OSError, ValueError):
-                break
-
-            if exceptional or not readable:
-                break
-
-            for sock in list(readable):
-                other = upstream if sock is client_sock else client_sock
+            while self._running and sel.get_map():
+                remaining = idle_deadline - time.monotonic()
+                if remaining <= 0:
+                    break
                 try:
-                    data = sock.recv(16384)
-                except BlockingIOError:
+                    events = sel.select(timeout=min(1.0, remaining))
+                except (OSError, ValueError):
+                    break
+
+                if not events:
                     continue
-                except OSError:
-                    return
-                if not data:
-                    if sock in sockets:
-                        sockets.remove(sock)
+
+                idle_deadline = time.monotonic() + 60.0
+                for key, _mask in events:
+                    sock: socket.socket = key.fileobj  # type: ignore[assignment]
+                    other: socket.socket = key.data
                     try:
-                        other.shutdown(socket.SHUT_WR)
+                        data = sock.recv(16384)
+                    except BlockingIOError:
+                        continue
                     except OSError:
-                        pass
-                    continue
-                try:
-                    other.setblocking(True)
-                    other.settimeout(10.0)
-                    other.sendall(data)
-                    other.setblocking(False)
-                except OSError:
-                    return
+                        return
+                    if not data:
+                        try:
+                            sel.unregister(sock)
+                        except (KeyError, ValueError):
+                            pass
+                        try:
+                            other.shutdown(socket.SHUT_WR)
+                        except OSError:
+                            pass
+                        continue
+                    try:
+                        other.setblocking(True)
+                        other.settimeout(10.0)
+                        other.sendall(data)
+                        other.setblocking(False)
+                    except OSError:
+                        return
+        finally:
+            sel.close()
 
     @staticmethod
     def _send_error(sock: socket.socket, code: int, message: str) -> None:
+        try:
+            reason = http.HTTPStatus(code).phrase
+        except ValueError:
+            reason = "Error"
+        safe_message = html.escape(message, quote=True)
         body = (
             f"<html><body><h3>OrtakAg Yerel Proxy ({code})</h3>"
-            f"<p>{message}</p></body></html>"
+            f"<p>{safe_message}</p></body></html>"
         ).encode("utf-8")
         resp = (
-            f"HTTP/1.1 {code} {message}\r\n"
+            f"HTTP/1.1 {code} {reason}\r\n"
             f"Content-Type: text/html; charset=utf-8\r\n"
             f"Content-Length: {len(body)}\r\n"
             f"Connection: close\r\n\r\n"

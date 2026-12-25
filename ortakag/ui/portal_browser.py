@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Callable
 
 from PySide6.QtCore import Qt, QUrl, Signal
@@ -27,6 +28,7 @@ from PySide6.QtWidgets import (
 
 from ortakag.core.browser_launcher import launch_clean_external_browser
 from ortakag.core.local_proxy import LocalDhcpDnsProxy
+from ortakag.core.url_utils import sanitize_portal_url
 from ortakag.ui.icons import make_status_icon
 
 try:
@@ -77,6 +79,9 @@ if WEBENGINE_AVAILABLE:
         def createWindow(self, _window_type: QWebEnginePage.WebWindowType) -> QWebEnginePage:
             # Bazı ortak ağ portalları giriş düğmesini yeni sekmede açar; aynı sayfada yakala
             return self
+
+
+_URL_SCHEME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*:(?![0-9]+(?:/|$))")
 
 
 class CaptivePortalWindow(QMainWindow):
@@ -247,21 +252,28 @@ class CaptivePortalWindow(QMainWindow):
         tb.addWidget(go_btn)
 
     def set_network_urls(self, detected_portal_url: str, gateway_ip: str) -> None:
-        if detected_portal_url:
-            self._detected_url = detected_portal_url
-        self._gateway_url = f"http://{gateway_ip}/" if gateway_ip else ""
+        safe_detected = sanitize_portal_url(detected_portal_url)
+        if safe_detected:
+            self._detected_url = safe_detected
+        self._gateway_url = sanitize_portal_url(f"http://{gateway_ip}/") if gateway_ip else ""
         self._btn_gateway.setEnabled(bool(self._gateway_url))
 
     def open_url(self, url: str) -> None:
         cleaned = url.strip()
         if not cleaned:
             cleaned = self._detected_url or "http://neverssl.com/"
-        if not cleaned.startswith(("http://", "https://")):
+        if not _URL_SCHEME_RE.match(cleaned) and not cleaned.startswith("-"):
             cleaned = "http://" + cleaned
-        self._url_edit.setText(cleaned)
+        safe = sanitize_portal_url(cleaned)
+        if not safe:
+            msg = f"Güvenli olmayan URL engellendi: {url!r}"
+            self.log_message.emit(msg)
+            self._banner_label.setText(msg)
+            return
+        self._url_edit.setText(safe)
         if self._web_view is not None:
-            self._web_view.setUrl(QUrl(cleaned))
-        self.log_message.emit(f"Portal tarayıcısı açılıyor: {cleaned}")
+            self._web_view.setUrl(QUrl(safe))
+        self.log_message.emit(f"Portal tarayıcısı açılıyor: {safe}")
 
     def mark_online(self) -> None:
         self._set_banner_mode("online")

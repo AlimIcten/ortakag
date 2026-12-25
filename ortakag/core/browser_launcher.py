@@ -13,6 +13,8 @@ import tempfile
 import threading
 from pathlib import Path
 
+from ortakag.core.url_utils import sanitize_portal_url
+
 
 CHROMIUM_CANDIDATES = [
     "chromium",
@@ -72,9 +74,13 @@ def launch_clean_external_browser(
     url: str,
     proxy_host: str = "127.0.0.1",
     proxy_port: int = 0,
-    ignore_cert_errors: bool = True,
+    ignore_cert_errors: bool = False,
 ) -> tuple[bool, str]:
     """Geçici temiz profille harici tarayıcıda captive portal URL'sini açar."""
+    safe_url = sanitize_portal_url(url)
+    if not safe_url:
+        return False, "Geçersiz veya güvenli olmayan portal URL'si reddedildi."
+
     found = detect_available_external_browser()
     if not found:
         return False, "Sistemde başlatılabilecek bir web tarayıcısı bulunamadı."
@@ -95,7 +101,7 @@ def launch_clean_external_browser(
                 args.append(f"--proxy-server=http://{proxy_host}:{proxy_port}")
             if ignore_cert_errors:
                 args.append("--ignore-certificate-errors")
-            args.append(url)
+            args.extend(["--", safe_url])
             proc = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             _schedule_profile_cleanup(proc, profile_dir)
             return True, f"Temiz profille başlatıldı: {Path(binary).name}"
@@ -128,14 +134,15 @@ def launch_clean_external_browser(
                 "--new-instance",
                 "--profile",
                 str(profile_dir),
-                url,
+                "--",
+                safe_url,
             ]
             proc = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             _schedule_profile_cleanup(proc, profile_dir)
             return True, f"Temiz profille başlatıldı: {Path(binary).name}"
 
-        # Son çare: xdg-open
-        subprocess.Popen([binary, url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        # Son çare: xdg-open (`--` seçeneğini desteklemez; safe_url şema doğrulaması ile http(s):// başlar)
+        subprocess.Popen([binary, safe_url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         return True, "Varsayılan tarayıcıda açıldı (xdg-open)."
     except OSError as exc:
         return False, f"Tarayıcı başlatılamadı: {exc}"

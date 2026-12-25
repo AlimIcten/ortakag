@@ -163,6 +163,23 @@ class TestDnsClient(unittest.TestCase):
         self.assertEqual(res.first_ip, "192.168.1.1")
         self.assertIsNone(res.server_used)
 
+    def test_query_dns_server_returns_error_on_invalid_hostname(self) -> None:
+        for bad_host in ["a" * 64 + ".com", "foo..bar.com", "..bad.."]:
+            with self.subTest(bad_host=bad_host):
+                res = query_dns_server(bad_host, "192.168.1.1", timeout=0.5)
+                self.assertIsNone(res.first_ip)
+                self.assertIsNotNone(res.error)
+
+    def test_resolve_with_dhcp_dns_handles_invalid_hostname_without_raising(self) -> None:
+        res = resolve_with_dhcp_dns(
+            "a" * 64 + ".invalid",
+            ["192.168.1.1"],
+            timeout=0.5,
+            allow_system_fallback=True,
+        )
+        self.assertIsNone(res.first_ip)
+        self.assertIsNotNone(res.error)
+
 
 if __name__ == "__main__":
     unittest.main()

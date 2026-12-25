@@ -6,17 +6,22 @@ DHCP DNS + saf HTTP (port 80) ile captive portal giriş sayfasını tespit eder.
 
 from __future__ import annotations
 
+import concurrent.futures
+from concurrent.futures import Future, ThreadPoolExecutor
 import enum
 import http.client
+import ipaddress
 import json
 import re
 import socket
 import ssl
+import threading
 import urllib.parse
 from dataclasses import dataclass, field
 
 from ortakag.core.dns_client import resolve_with_dhcp_dns
 from ortakag.core.network_info import NetworkSnapshot
+from ortakag.core.url_utils import is_safe_http_url, sanitize_portal_url
 
 
 class ConnectivityStatus(enum.Enum):
@@ -99,7 +104,74 @@ class PortalDetectionResult:
     reason: str = ""
     rfc8908_api_used: bool = False
     dns_hijack_detected: bool = False
+    system_dns_ok: bool | None = None
+    system_dns_error: str = ""
     attempts: list[ProbeAttempt] = field(default_factory=list)
+
+
+_SYSTEM_DNS_EXECUTOR = ThreadPoolExecutor(
+    max_workers=1,
+    thread_name_prefix="ortakag-sysdns",
+)
+_SYSDNS_LOCK = threading.Lock()
+_sysdns_inflight: tuple[str, Future[tuple[list[str], str]]] | None = None
+
+
+def _resolve_system_ipv4(hostname: str) -> tuple[list[str], str]:
+    try:
+        infos = socket.getaddrinfo(hostname, 80, socket.AF_INET, socket.SOCK_STREAM)
+        ips = list(dict.fromkeys(info[4][0] for info in infos if info and info[4]))
+        return ips, ""
+    except (OSError, UnicodeError) as exc:
+        return [], str(exc)
+
+
+def _check_system_dns_works(
+    hostname: str = "connectivitycheck.gstatic.com",
+    timeout: float = 2.5,
+) -> tuple[bool, str]:
+    """Sistem DNS çözücüsünün (systemd-resolved / /etc/resolv.conf) gerçekten çalışıp çalışmadığını test eder."""
+    global _sysdns_inflight
+
+    fut: Future[tuple[list[str], str]] | None = None
+    with _SYSDNS_LOCK:
+        if _sysdns_inflight is not None:
+            inflight_host, inflight_fut = _sysdns_inflight
+            if inflight_fut.done():
+                _sysdns_inflight = None
+            elif inflight_host == hostname:
+                fut = inflight_fut
+            else:
+                return False, f"Sistem DNS zaman aşımına uğradı ({timeout:.1f} sn)."
+
+        if fut is None:
+            fut = _SYSTEM_DNS_EXECUTOR.submit(_resolve_system_ipv4, hostname)
+            _sysdns_inflight = (hostname, fut)
+
+    try:
+        ips, err = fut.result(timeout=timeout)
+    except concurrent.futures.TimeoutError:
+        return False, f"Sistem DNS zaman aşımına uğradı ({timeout:.1f} sn)."
+    finally:
+        with _SYSDNS_LOCK:
+            if _sysdns_inflight is not None and _sysdns_inflight[1] is fut and fut.done():
+                _sysdns_inflight = None
+
+    if err:
+        return False, err
+
+    if not ips:
+        return False, "Sistem DNS IPv4 adresi döndürmedi."
+
+    for ip_str in ips:
+        try:
+            ip = ipaddress.ip_address(ip_str)
+            if ip.is_global and not ip.is_multicast:
+                return True, ""
+        except ValueError:
+            continue
+
+    return False, f"Sistem DNS özel/yönlendirilmiş IP döndürdü ({', '.join(ips)})."
 
 
 _META_REFRESH_RE = re.compile(
@@ -126,8 +198,9 @@ def extract_embedded_redirect_url(html_body: str, base_url: str) -> str:
         match = pattern.search(html_body)
         if match:
             raw = match.group(1).strip().strip("'\"")
-            if raw:
-                return urllib.parse.urljoin(base_url, raw)
+            safe = sanitize_portal_url(raw, base_url=base_url)
+            if safe:
+                return safe
     return ""
 
 
@@ -168,13 +241,21 @@ def _https_get_to_ip(
     path: str,
     port: int = 443,
     timeout: float = 3.5,
+    verify_tls: bool = True,
 ) -> tuple[int, dict[str, str], str]:
     """Belirtilen IP'ye SNI ile HTTPS GET isteği gönderir (RFC 8908 API için)."""
     ctx = ssl.create_default_context()
-    ctx.check_hostname = False
-    ctx.verify_mode = ssl.CERT_NONE
+    if not verify_tls:
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+
     raw_sock = socket.create_connection((target_ip, port), timeout=timeout)
-    tls_sock = ctx.wrap_socket(raw_sock, server_hostname=hostname)
+    try:
+        tls_sock = ctx.wrap_socket(raw_sock, server_hostname=hostname)
+    except Exception:
+        raw_sock.close()
+        raise
+
     conn = http.client.HTTPSConnection(hostname, port=port, timeout=timeout, context=ctx)
     conn.sock = tls_sock
     try:
@@ -201,8 +282,11 @@ def _query_rfc8908_api(uri: str, dns_servers: list[str], timeout: float = 3.0) -
 
     Dönen değer: (captive_boolean, user_portal_url)
     """
-    parsed = urllib.parse.urlparse(uri)
-    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+    if not is_safe_http_url(uri):
+        return False, ""
+
+    parsed = urllib.parse.urlsplit(uri.strip())
+    if not parsed.hostname:
         return False, ""
 
     dns_res = resolve_with_dhcp_dns(parsed.hostname, dns_servers, timeout=2.0)
@@ -212,9 +296,9 @@ def _query_rfc8908_api(uri: str, dns_servers: list[str], timeout: float = 3.0) -
     path = parsed.path or "/"
     if parsed.query:
         path = f"{path}?{parsed.query}"
-    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
     try:
-        if parsed.scheme == "https":
+        if parsed.scheme.lower() == "https":
             status, _headers, body = _https_get_to_ip(
                 dns_res.first_ip,
                 parsed.hostname,
@@ -234,7 +318,8 @@ def _query_rfc8908_api(uri: str, dns_servers: list[str], timeout: float = 3.0) -
         if status == 200:
             data = json.loads(body)
             if isinstance(data, dict) and data.get("captive") is True:
-                portal_url = str(data.get("user-portal-url", "")).strip()
+                raw_portal_url = str(data.get("user-portal-url", "")).strip()
+                portal_url = sanitize_portal_url(raw_portal_url)
                 return True, portal_url
             if isinstance(data, dict) and data.get("captive") is False:
                 return False, ""
@@ -258,8 +343,8 @@ def evaluate_probe_response(
 
     # 1. HTTP yönlendirmesi (301/302/303/307/308) -> kesin captive portal
     if status in (301, 302, 303, 307, 308) and location:
-        full_url = urllib.parse.urljoin(probe.url, location)
-        return False, True, full_url
+        full_url = sanitize_portal_url(location, base_url=probe.url)
+        return False, True, full_url or probe.url
 
     # 2. HTTP 511 Network Authentication Required (RFC 6585)
     if status == 511:
@@ -281,6 +366,54 @@ def evaluate_probe_response(
         return False, True, embedded or probe.url
 
     return False, False, ""
+
+
+def _execute_probe(
+    probe: ProbeEndpoint,
+    dns_servers: list[str],
+    timeout: float,
+) -> tuple[ProbeAttempt, bool, bool, str]:
+    """Tek bir HTTP probe ucunu DNS çözümleme + HTTP GET ile test eder."""
+    attempt = ProbeAttempt(endpoint_name=probe.name, url=probe.url)
+    dns_res = resolve_with_dhcp_dns(
+        probe.host,
+        dns_servers,
+        timeout=min(2.0, timeout),
+        allow_system_fallback=True,
+    )
+    attempt.dns_server_used = dns_res.server_used or ""
+
+    if not dns_res.first_ip:
+        attempt.error = dns_res.error or "DNS çözümlenemedi."
+        return attempt, False, False, ""
+
+    attempt.resolved_ip = dns_res.first_ip
+    attempt.dns_hijacked = dns_res.has_private_ip
+
+    try:
+        status, headers, body = _http_get_to_ip(
+            dns_res.first_ip,
+            probe.host,
+            probe.path,
+            port=80,
+            timeout=timeout,
+        )
+        attempt.http_status = status
+        attempt.redirect_location = headers.get("location", "")
+
+        is_online, is_portal, found_url = evaluate_probe_response(
+            probe,
+            status,
+            headers,
+            body,
+            dns_hijacked=attempt.dns_hijacked,
+        )
+        attempt.online_confirmed = is_online
+        attempt.portal_detected = is_portal
+        return attempt, is_online, is_portal, found_url
+    except (OSError, http.client.HTTPException, socket.timeout) as exc:
+        attempt.error = str(exc)
+        return attempt, False, False, ""
 
 
 def detect_captive_portal(
@@ -313,82 +446,125 @@ def detect_captive_portal(
 
     probe_list = probes if probes is not None else DEFAULT_PROBES
     online_votes = 0
-    portal_url_found = ""
+    online_host = ""
     dns_hijack_seen = False
 
-    # 2. Çoklu HTTP probe kontrolleri (doğrudan DHCP DNS üzerinden)
-    for probe in probe_list:
-        attempt = ProbeAttempt(endpoint_name=probe.name, url=probe.url)
-        dns_res = resolve_with_dhcp_dns(
-            probe.host,
-            dns_servers,
-            timeout=min(2.0, timeout),
-            allow_system_fallback=True,
-        )
-        attempt.dns_server_used = dns_res.server_used or ""
-
-        if not dns_res.first_ip:
-            attempt.error = dns_res.error or "DNS çözümlenemedi."
-            attempts.append(attempt)
-            continue
-
-        attempt.resolved_ip = dns_res.first_ip
-        attempt.dns_hijacked = dns_res.has_private_ip
+    # 2. Çoklu HTTP probe kontrolleri (doğrudan DHCP DNS üzerinden, paralel)
+    indexed_attempts: list[tuple[int, ProbeAttempt]] = []
+    if len(probe_list) == 1:
+        probe = probe_list[0]
+        attempt, is_online, is_portal, found_url = _execute_probe(probe, dns_servers, timeout)
+        indexed_attempts.append((0, attempt))
         if attempt.dns_hijacked:
             dns_hijack_seen = True
-
+        if is_portal:
+            portal_url_found = sanitize_portal_url(found_url) or probe.url
+            return PortalDetectionResult(
+                status=ConnectivityStatus.PORTAL_REQUIRED,
+                portal_url=portal_url_found,
+                reason=(
+                    f"{probe.name} isteği captive portal tarafından yakalandı "
+                    f"(HTTP {attempt.http_status}"
+                    f"{', DNS yönlendirmeli' if attempt.dns_hijacked else ''})."
+                ),
+                dns_hijack_detected=dns_hijack_seen,
+                attempts=[attempt],
+            )
+        if is_online:
+            online_votes = 1
+            online_host = probe.host
+    elif len(probe_list) > 1:
+        executor = ThreadPoolExecutor(
+            max_workers=min(len(probe_list), 5),
+            thread_name_prefix="ortakag-probe",
+        )
+        future_to_probe = {
+            executor.submit(_execute_probe, probe, dns_servers, timeout): (idx, probe)
+            for idx, probe in enumerate(probe_list)
+        }
         try:
-            status, headers, body = _http_get_to_ip(
-                dns_res.first_ip,
-                probe.host,
-                probe.path,
-                port=80,
-                timeout=timeout,
-            )
-            attempt.http_status = status
-            attempt.redirect_location = headers.get("location", "")
-
-            is_online, is_portal, found_url = evaluate_probe_response(
-                probe,
-                status,
-                headers,
-                body,
-                dns_hijacked=attempt.dns_hijacked,
-            )
-            attempt.online_confirmed = is_online
-            attempt.portal_detected = is_portal
-            attempts.append(attempt)
-
-            if is_portal:
-                portal_url_found = found_url or probe.url
-                return PortalDetectionResult(
-                    status=ConnectivityStatus.PORTAL_REQUIRED,
-                    portal_url=portal_url_found,
-                    reason=(
-                        f"{probe.name} isteği captive portal tarafından yakalandı "
-                        f"(HTTP {status}{', DNS yönlendirmeli' if attempt.dns_hijacked else ''})."
-                    ),
-                    dns_hijack_detected=dns_hijack_seen,
-                    attempts=attempts,
-                )
-
-            if is_online:
-                online_votes += 1
-                # İlk 2 probe hızlıca çevrimiçi diyorsa yeterlidir (hızlı yanıt)
-                if online_votes >= 2:
-                    return PortalDetectionResult(
-                        status=ConnectivityStatus.ONLINE,
-                        reason="İnternet erişimi doğrulandı.",
-                        attempts=attempts,
+            for fut in concurrent.futures.as_completed(future_to_probe):
+                idx, probe = future_to_probe[fut]
+                try:
+                    attempt, is_online, is_portal, found_url = fut.result()
+                except Exception as exc:
+                    attempt = ProbeAttempt(
+                        endpoint_name=probe.name,
+                        url=probe.url,
+                        error=str(exc),
                     )
-        except (OSError, http.client.HTTPException, socket.timeout) as exc:
-            attempt.error = str(exc)
-            attempts.append(attempt)
+                    is_online = False
+                    is_portal = False
+                    found_url = ""
+
+                indexed_attempts.append((idx, attempt))
+                if attempt.dns_hijacked:
+                    dns_hijack_seen = True
+
+                if is_portal:
+                    for pending in future_to_probe:
+                        pending.cancel()
+                    ordered = [a for _, a in sorted(indexed_attempts, key=lambda pair: pair[0])]
+                    portal_url_found = sanitize_portal_url(found_url) or probe.url
+                    return PortalDetectionResult(
+                        status=ConnectivityStatus.PORTAL_REQUIRED,
+                        portal_url=portal_url_found,
+                        reason=(
+                            f"{probe.name} isteği captive portal tarafından yakalandı "
+                            f"(HTTP {attempt.http_status}"
+                            f"{', DNS yönlendirmeli' if attempt.dns_hijacked else ''})."
+                        ),
+                        dns_hijack_detected=dns_hijack_seen,
+                        attempts=ordered,
+                    )
+
+                if is_online:
+                    online_votes += 1
+                    if not online_host:
+                        online_host = probe.host
+                    # İlk 2 probe hızlıca çevrimiçi diyorsa yeterlidir (hızlı yanıt)
+                    if online_votes >= 2:
+                        for pending in future_to_probe:
+                            pending.cancel()
+                        ordered = [a for _, a in sorted(indexed_attempts, key=lambda pair: pair[0])]
+                        sys_dns_ok, sys_dns_err = _check_system_dns_works(online_host)
+                        reason = (
+                            "İnternet erişimi doğrulandı."
+                            if sys_dns_ok
+                            else (
+                                "Captive portal geçildi ancak sistem DNS çözümlemesi başarısız "
+                                "(diğer uygulamalar internete çıkamayabilir)."
+                            )
+                        )
+                        return PortalDetectionResult(
+                            status=ConnectivityStatus.ONLINE,
+                            reason=reason,
+                            system_dns_ok=sys_dns_ok,
+                            system_dns_error=sys_dns_err,
+                            attempts=ordered,
+                        )
+        finally:
+            executor.shutdown(wait=False, cancel_futures=True)
+
+    attempts = [a for _, a in sorted(indexed_attempts, key=lambda pair: pair[0])]
 
     if online_votes >= 1:
+        sys_dns_ok, sys_dns_err = _check_system_dns_works(
+            online_host or "connectivitycheck.gstatic.com"
+        )
+        reason = (
+            "İnternet erişimi doğrulandı."
+            if sys_dns_ok
+            else (
+                "Captive portal geçildi ancak sistem DNS çözümlemesi başarısız "
+                "(diğer uygulamalar internete çıkamayabilir)."
+            )
+        )
         return PortalDetectionResult(
             status=ConnectivityStatus.ONLINE,
-            reason="İnternet erişimi doğrulandı.",
+            reason=reason,
+            system_dns_ok=sys_dns_ok,
+            system_dns_error=sys_dns_err,
             attempts=attempts,
         )
 
@@ -413,7 +589,9 @@ def detect_captive_portal(
             attempts.append(gw_attempt)
             if status in (200, 301, 302, 303, 307, 308):
                 loc = headers.get("location", "").strip()
-                target = urllib.parse.urljoin(gw_url, loc) if loc else gw_url
+                target = sanitize_portal_url(loc, base_url=gw_url) if loc else gw_url
+                if not target:
+                    target = gw_url
                 embedded = extract_embedded_redirect_url(body, target) if status == 200 else ""
                 return PortalDetectionResult(
                     status=ConnectivityStatus.PORTAL_REQUIRED,

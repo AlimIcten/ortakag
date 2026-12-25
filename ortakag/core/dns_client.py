@@ -238,7 +238,14 @@ def query_dns_server(
             ipv4_addresses=[cleaned],
         )
 
-    txid, query_packet = build_dns_query(cleaned, qtype=DNS_TYPE_A)
+    try:
+        txid, query_packet = build_dns_query(cleaned, qtype=DNS_TYPE_A)
+    except (ValueError, UnicodeError) as exc:
+        return DnsLookupResult(
+            hostname=cleaned,
+            server_used=dns_server,
+            error=f"Geçersiz alan adı ({cleaned}): {exc}",
+        )
 
     family = socket.AF_INET6 if ":" in dns_server else socket.AF_INET
     try:
@@ -299,7 +306,7 @@ def resolve_with_dhcp_dns(
                     ipv4_addresses=ips,
                     used_system_fallback=True,
                 )
-        except OSError as exc:
+        except (OSError, UnicodeError) as exc:
             last_error = f"Sistem DNS hatası: {exc}"
 
     return DnsLookupResult(
