@@ -6,10 +6,12 @@ import http.client
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import socket
 import threading
+import time
 import unittest
 from unittest.mock import patch
 
-from ortakag.core.local_proxy import LocalDhcpDnsProxy, _split_host_port
+from ortakag.core.dns_client import DnsLookupResult
+from ortakag.core.local_proxy import LocalDhcpDnsProxy, _is_loopback_target, _split_host_port
 
 
 class _DummyHandler(BaseHTTPRequestHandler):
@@ -150,6 +152,112 @@ class TestLocalProxy(unittest.TestCase):
                 self.assertIn(b"400 ", resp)
         finally:
             proxy.stop()
+
+    def test_is_loopback_target_blocks_unspecified_and_ipv4_mapped(self) -> None:
+        blocked = [
+            "127.0.0.1",
+            "127.0.0.53",
+            "::1",
+            "[::1]",
+            "localhost",
+            "LOCALHOST.",
+            "0.0.0.0",
+            "::",
+            "[::]",
+            "::ffff:127.0.0.1",
+            "[::ffff:127.0.0.1]",
+            "::ffff:0.0.0.0",
+            "[::ffff:0.0.0.0]",
+        ]
+        for target in blocked:
+            with self.subTest(target=target):
+                self.assertTrue(_is_loopback_target(target))
+
+        self.assertFalse(_is_loopback_target("192.168.1.1"))
+        self.assertFalse(_is_loopback_target("93.184.216.34"))
+        self.assertFalse(_is_loopback_target("portal.example.com"))
+
+    def test_proxy_blocks_unspecified_and_mapped_loopback_requests(self) -> None:
+        proxy = LocalDhcpDnsProxy(dns_servers=[], use_dhcp_dns=False)
+        port = proxy.start()
+        try:
+            for target_url, host_hdr in [
+                ("http://0.0.0.0:80/", "0.0.0.0"),
+                ("http://[::]:80/", "[::]"),
+                ("http://[::ffff:127.0.0.1]:80/", "[::ffff:127.0.0.1]"),
+            ]:
+                with self.subTest(target_url=target_url):
+                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3.0)
+                    conn.request("GET", target_url, headers={"Host": host_hdr})
+                    resp = conn.getresponse()
+                    self.assertEqual(resp.status, 403)
+                    conn.close()
+
+            with patch.object(proxy, "_resolve_host", return_value=("0.0.0.0", "dhcp")):
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3.0)
+                conn.request("GET", "http://rebind.local/", headers={"Host": "rebind.local"})
+                resp = conn.getresponse()
+                self.assertEqual(resp.status, 403)
+                conn.close()
+        finally:
+            proxy.stop()
+
+    def test_send_error_uses_fixed_status_reason_and_escapes_html(self) -> None:
+        left, right = socket.socketpair()
+        try:
+            LocalDhcpDnsProxy._send_error(
+                left,
+                502,
+                "DNS failed for <script>alert(1)</script>\r\nSet-Cookie: evil=1",
+            )
+            left.close()
+            raw = right.recv(4096)
+        finally:
+            right.close()
+
+        head, body = raw.split(b"\r\n\r\n", 1)
+        head_text = head.decode("ascii")
+        body_text = body.decode("utf-8")
+        self.assertTrue(head_text.startswith("HTTP/1.1 502 Bad Gateway\r\n"))
+        self.assertNotIn("Set-Cookie", head_text)
+        self.assertNotIn("<script>", body_text)
+        self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", body_text)
+
+    def test_dns_cache_hits_expires_and_clears_on_server_update(self) -> None:
+        proxy = LocalDhcpDnsProxy(
+            dns_servers=["192.168.1.1"],
+            use_dhcp_dns=True,
+            dns_cache_ttl=0.2,
+        )
+        fake_res = DnsLookupResult("portal.example", "192.168.1.1", ipv4_addresses=["10.0.0.5"])
+
+        with patch("ortakag.core.local_proxy.resolve_with_dhcp_dns", return_value=fake_res) as mock_dns:
+            ip1, src1 = proxy._resolve_host("portal.example")
+            ip2, src2 = proxy._resolve_host("PORTAL.EXAMPLE")
+            self.assertEqual((ip1, src1), ("10.0.0.5", "192.168.1.1"))
+            self.assertEqual((ip2, src2), ("10.0.0.5", "192.168.1.1"))
+            self.assertEqual(mock_dns.call_count, 1)
+
+            # Sunucu listesi güncellenince önbellek temizlenmeli
+            proxy.update_dns_servers(["192.168.1.2"])
+            proxy._resolve_host("portal.example")
+            self.assertEqual(mock_dns.call_count, 2)
+
+            # TTL dolunca tekrar sorgulanmalı
+            time.sleep(0.25)
+            proxy._resolve_host("portal.example")
+            self.assertEqual(mock_dns.call_count, 3)
+
+    def test_proxy_manages_bounded_executor_lifecycle(self) -> None:
+        proxy = LocalDhcpDnsProxy(dns_servers=[], use_dhcp_dns=False, max_workers=8)
+        self.assertIsNone(proxy._executor)
+        proxy.start()
+        try:
+            self.assertIsNotNone(proxy._executor)
+            self.assertEqual(proxy._executor._max_workers, 8)
+        finally:
+            proxy.stop()
+        self.assertIsNone(proxy._executor)
 
 
 if __name__ == "__main__":

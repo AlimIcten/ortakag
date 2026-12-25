@@ -50,6 +50,7 @@ from ortakag.core.system_fixer import (
     is_autostart_enabled,
     set_autostart_enabled,
 )
+from ortakag.core.url_utils import sanitize_portal_url
 from ortakag.ui.icons import make_status_icon
 from ortakag.ui.portal_browser import WEBENGINE_AVAILABLE, CaptivePortalWindow
 
@@ -58,16 +59,20 @@ class NetworkCheckThread(QThread):
     """Ağ durumunu ve captive portal testlerini arayüzü dondurmadan yürütür."""
 
     finished_check = Signal(object, object, object)  # snapshot, portal_result, issues
+    failed_check = Signal(str)
 
     def __init__(self, check_nm_connectivity: bool = False, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._check_nm_connectivity = check_nm_connectivity
 
     def run(self) -> None:
-        snapshot = collect_network_snapshot(check_nm_connectivity=self._check_nm_connectivity)
-        portal_result = detect_captive_portal(snapshot)
-        issues = analyze_network(snapshot, portal_result)
-        self.finished_check.emit(snapshot, portal_result, issues)
+        try:
+            snapshot = collect_network_snapshot(check_nm_connectivity=self._check_nm_connectivity)
+            portal_result = detect_captive_portal(snapshot)
+            issues = analyze_network(snapshot, portal_result)
+            self.finished_check.emit(snapshot, portal_result, issues)
+        except Exception as exc:
+            self.failed_check.emit(str(exc))
 
 
 class FixActionThread(QThread):
@@ -86,7 +91,10 @@ class FixActionThread(QThread):
         self._fn = fn
 
     def run(self) -> None:
-        result = self._fn()
+        try:
+            result = self._fn()
+        except Exception as exc:
+            result = ActionResult(False, f"Beklenmeyen hata: {exc}")
         self.finished_action.emit(self._action_name, result)
 
 
@@ -266,7 +274,7 @@ class MainWindow(QMainWindow):
             (
                 "Geçici DHCP DNS Modu",
                 "enable_temp_dhcp_dns",
-                "Aktif bağlantıda özel DNS'i geçici kaldırıp yönlendirici DHCP DNS'ini kullanır.",
+                "Aktif bağlantıda özel DNS ve DoT/DNSSEC'i geçici kapatıp tüm uygulamaları yerel DHCP DNS'e yönlendirir.",
             ),
             (
                 "Bu Ağda MAC Sabitle",
@@ -457,10 +465,20 @@ class MainWindow(QMainWindow):
         worker = NetworkCheckThread(check_nm_connectivity=manual, parent=self)
         self._active_threads.add(worker)
         worker.finished_check.connect(self._on_check_finished)
+        worker.failed_check.connect(self._on_check_failed)
         worker.finished.connect(lambda w=worker: self._cleanup_thread(w))
         worker.start()
 
+    def _on_check_failed(self, error_message: str) -> None:
+        self._check_in_progress = False
+        self._btn_recheck.setEnabled(True)
+        self.append_log(f"[HATA] Ağ kontrolü başarısız oldu: {error_message}")
+        self.statusBar().showMessage(f"Ağ kontrolü hatası: {error_message}", 6000)
+
     def _cleanup_thread(self, thread: QThread) -> None:
+        if isinstance(thread, NetworkCheckThread):
+            self._check_in_progress = False
+            self._btn_recheck.setEnabled(True)
         self._active_threads.discard(thread)
         thread.deleteLater()
 
@@ -492,9 +510,18 @@ class MainWindow(QMainWindow):
             self._portal_window.set_network_urls(
                 portal_result.portal_url, snapshot.gateway
             )
-            if portal_result.status == ConnectivityStatus.ONLINE:
+            if (
+                portal_result.status == ConnectivityStatus.ONLINE
+                and portal_result.system_dns_ok is not False
+            ):
                 self._portal_window.mark_online()
-            elif portal_result.status == ConnectivityStatus.PORTAL_REQUIRED:
+            elif (
+                portal_result.status == ConnectivityStatus.PORTAL_REQUIRED
+                or (
+                    portal_result.status == ConnectivityStatus.ONLINE
+                    and portal_result.system_dns_ok is False
+                )
+            ):
                 self._portal_window.mark_portal_pending()
 
         if prev_status != portal_result.status:
@@ -502,7 +529,9 @@ class MainWindow(QMainWindow):
                 f"Durum değişti -> {portal_result.status.value}: {portal_result.reason}"
             )
 
-        icon_state, short_title = self._status_to_tray_info(portal_result.status)
+        icon_state, short_title = self._status_to_tray_info(
+            portal_result.status, portal_result.system_dns_ok
+        )
         self.status_updated.emit(icon_state, short_title, portal_result.portal_url)
         self.statusBar().showMessage(
             f"Son kontrol: {datetime.now().strftime('%H:%M:%S')} | "
@@ -510,8 +539,13 @@ class MainWindow(QMainWindow):
         )
 
     @staticmethod
-    def _status_to_tray_info(status: ConnectivityStatus) -> tuple[str, str]:
+    def _status_to_tray_info(
+        status: ConnectivityStatus,
+        system_dns_ok: bool | None = None,
+    ) -> tuple[str, str]:
         if status == ConnectivityStatus.ONLINE:
+            if system_dns_ok is False:
+                return "limited", "Portal Geçildi — Sistem DNS Sorunu"
             return "online", "İnternet Bağlı"
         if status == ConnectivityStatus.PORTAL_REQUIRED:
             return "portal", "Captive Portal Girişi Gerekli"
@@ -524,7 +558,7 @@ class MainWindow(QMainWindow):
         snap: NetworkSnapshot,
         res: PortalDetectionResult,
     ) -> None:
-        icon_state, title = self._status_to_tray_info(res.status)
+        icon_state, title = self._status_to_tray_info(res.status, res.system_dns_ok)
         self._status_icon_lbl.setPixmap(make_status_icon(icon_state, 52).pixmap(52, 52))
         self.setWindowIcon(make_status_icon(icon_state, 64))
         self._status_title.setText(title)
@@ -624,13 +658,21 @@ class MainWindow(QMainWindow):
             for col, text in enumerate(cells):
                 self._probe_table.setItem(row, col, QTableWidgetItem(text))
 
+    def _resolve_safe_portal_url(self, custom_url: str = "") -> str:
+        candidates = [
+            custom_url,
+            self._portal_result.portal_url,
+            f"http://{self._snapshot.gateway}/" if self._snapshot.gateway else "",
+            "http://neverssl.com/",
+        ]
+        for candidate in candidates:
+            safe = sanitize_portal_url(candidate)
+            if safe:
+                return safe
+        return "http://neverssl.com/"
+
     def open_portal_browser(self, custom_url: str = "") -> None:
-        target_url = (
-            custom_url
-            or self._portal_result.portal_url
-            or (f"http://{self._snapshot.gateway}/" if self._snapshot.gateway else "")
-            or "http://neverssl.com/"
-        )
+        target_url = self._resolve_safe_portal_url(custom_url)
         if self._portal_window is None:
             self._portal_window = CaptivePortalWindow(self._proxy, parent=None)
             self._portal_window.check_connectivity_requested.connect(
@@ -641,7 +683,10 @@ class MainWindow(QMainWindow):
 
         self._portal_window.set_dhcp_dns_checked(self._proxy.use_dhcp_dns)
         self._portal_window.set_network_urls(target_url, self._snapshot.gateway)
-        if self._portal_result.status == ConnectivityStatus.ONLINE:
+        if (
+            self._portal_result.status == ConnectivityStatus.ONLINE
+            and self._portal_result.system_dns_ok is not False
+        ):
             self._portal_window.mark_online()
         else:
             self._portal_window.mark_portal_pending()
@@ -652,16 +697,12 @@ class MainWindow(QMainWindow):
         self._portal_window.open_url(target_url)
 
     def open_external_clean_browser(self) -> None:
-        target_url = (
-            self._portal_result.portal_url
-            or (f"http://{self._snapshot.gateway}/" if self._snapshot.gateway else "")
-            or "http://neverssl.com/"
-        )
+        target_url = self._resolve_safe_portal_url()
         ok, msg = launch_clean_external_browser(
             target_url,
             proxy_host=self._proxy.host,
             proxy_port=self._proxy.port,
-            ignore_cert_errors=True,
+            ignore_cert_errors=False,
         )
         self.append_log(f"Harici temiz tarayıcı: {msg}")
         self.statusBar().showMessage(msg, 5000)

@@ -31,6 +31,9 @@ def _run_cli_check() -> int:
     print(f"Güvenlik Duvarı   : {snap.firewall.summary}")
     print(f"NM Connectivity   : {snap.nm_connectivity}")
     print(f"Durum             : {res.status.value}")
+    if res.system_dns_ok is not None:
+        sys_dns_label = "Tamam" if res.system_dns_ok else f"Başarısız ({res.system_dns_error})"
+        print(f"Sistem DNS        : {sys_dns_label}")
     print(f"Açıklama          : {res.reason}")
     if res.portal_url:
         print(f"Portal Adresi     : {res.portal_url}")

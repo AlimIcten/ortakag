@@ -78,14 +78,37 @@ class SystemFixer:
             parts.append(f"{len(vpns)} duraklatılmış VPN")
         return ", ".join(parts)
 
-    def _record_conn_original(self, conn_name: str, key: str, original_value: str) -> None:
+    @staticmethod
+    def _conn_selector(conn_name: str, conn_uuid: str = "") -> list[str]:
+        """`nmcli connection ...` komutları için güvenli `uuid`/`id` seçici döner."""
+        cleaned_uuid = conn_uuid.strip()
+        if cleaned_uuid and cleaned_uuid != "--":
+            return ["uuid", cleaned_uuid]
+        return ["id", conn_name]
+
+    def _record_conn_original(
+        self,
+        conn_name: str,
+        key: str,
+        original_value: str,
+        conn_uuid: str = "",
+    ) -> None:
         data = self._load_backup()
         conns = data.setdefault("connections", {})
         entry = conns.setdefault(conn_name, {})
+        changed = False
+        cleaned_uuid = conn_uuid.strip()
+        if cleaned_uuid and cleaned_uuid != "--":
+            uuids = data.setdefault("connection_uuids", {})
+            if uuids.get(conn_name) != cleaned_uuid:
+                uuids[conn_name] = cleaned_uuid
+                changed = True
         # İlk orijinal değeri koru, üzerine yazma; nmcli '--' değerini boş string'e çevir
         cleaned = "" if original_value.strip() == "--" else original_value
         if key not in entry:
             entry[key] = cleaned
+            changed = True
+        if changed:
             self._save_backup(data)
 
     def flush_dns_cache(self) -> ActionResult:
@@ -107,36 +130,102 @@ class SystemFixer:
         )
 
     def enable_temp_dhcp_dns(self, snapshot: NetworkSnapshot) -> ActionResult:
-        """Aktif bağlantıda geçici olarak DHCP DNS'i etkinleştirir (yedek alarak)."""
+        """Aktif bağlantıda geçici olarak yerel DHCP DNS'i etkinleştirir (DoT/DNSSEC kapatarak, yedekli).
+
+        `/etc/systemd/resolved.conf` dosyasına dokunmadan yalnızca aktif NetworkManager
+        profilinde `connection.dns-over-tls=0`, `connection.dnssec=0` ve `ipv4.dns-search=~.`
+        uygular; böylece normal tarayıcı ve tüm masaüstü uygulamaları ağın DHCP DNS'i üzerinden
+        internete çıkabilir.
+        """
         conn = snapshot.connection_name
         if not conn:
             return ActionResult(False, "Aktif NetworkManager bağlantısı bulunamadı.")
 
+        selector = self._conn_selector(conn, snapshot.connection_uuid)
         rc, _out, err = run_cmd(
-            ["nmcli", "connection", "modify", conn, "ipv4.ignore-auto-dns", "no", "ipv4.dns", ""],
+            [
+                "nmcli",
+                "connection",
+                "modify",
+                *selector,
+                "ipv4.ignore-auto-dns",
+                "no",
+                "ipv4.dns",
+                "",
+                "connection.dns-over-tls",
+                "0",
+                "connection.dnssec",
+                "0",
+                "ipv4.dns-search",
+                "~.",
+            ],
             timeout=5.0,
         )
         if rc != 0:
             return ActionResult(False, f"DNS ayarı değiştirilemedi: {err}")
 
         self._record_conn_original(
-            conn, "ipv4.ignore-auto-dns", "yes" if snapshot.ignore_auto_dns else "no"
+            conn,
+            "ipv4.ignore-auto-dns",
+            "yes" if snapshot.ignore_auto_dns else "no",
+            conn_uuid=snapshot.connection_uuid,
         )
         self._record_conn_original(
-            conn, "ipv4.dns", " ".join(snapshot.static_dns_configured)
+            conn,
+            "ipv4.dns",
+            " ".join(snapshot.static_dns_configured),
+            conn_uuid=snapshot.connection_uuid,
+        )
+        self._record_conn_original(
+            conn,
+            "connection.dns-over-tls",
+            snapshot.dns_over_tls_setting or "-1",
+            conn_uuid=snapshot.connection_uuid,
+        )
+        self._record_conn_original(
+            conn,
+            "connection.dnssec",
+            snapshot.dnssec_setting or "-1",
+            conn_uuid=snapshot.connection_uuid,
+        )
+        self._record_conn_original(
+            conn,
+            "ipv4.dns-search",
+            " ".join(snapshot.ipv4_dns_search),
+            conn_uuid=snapshot.connection_uuid,
         )
 
-        # Değişikliği uygula
-        rc2, _out2, err2 = run_cmd(["nmcli", "connection", "up", conn], timeout=12.0)
-        if rc2 != 0:
-            return ActionResult(
-                False,
-                f"DNS güncellendi ancak bağlantı yenilenemedi: {err2}",
-                changed_backup=True,
+        # Önce bağlantıyı koparmadan (portal oturumunu düşürmeden) canlı uygula
+        applied = False
+        apply_err = ""
+        if snapshot.interface:
+            rc_reapply, _out_r, err_r = run_cmd(
+                ["nmcli", "device", "reapply", snapshot.interface],
+                timeout=8.0,
             )
+            if rc_reapply == 0:
+                applied = True
+            else:
+                apply_err = err_r
+
+        if not applied:
+            rc2, _out2, err2 = run_cmd(["nmcli", "connection", "up", *selector], timeout=12.0)
+            if rc2 != 0:
+                return ActionResult(
+                    False,
+                    f"DNS güncellendi ancak bağlantı yenilenemedi: {err2 or apply_err}",
+                    changed_backup=True,
+                )
+
+        # systemd-resolved önbelleğini ve eski TLS durumunu sıfırla (best-effort)
+        if shutil.which("resolvectl"):
+            run_cmd(["resolvectl", "flush-caches"], timeout=3.0)
+            run_cmd(["resolvectl", "reset-server-features"], timeout=3.0)
+
         return ActionResult(
             True,
-            f"'{conn}' için geçici DHCP DNS modu açıldı. İşiniz bitince 'Geri Al' ile eski DNS'e dönebilirsiniz.",
+            f"'{conn}' için geçici DHCP DNS modu açıldı (DoT/DNSSEC bu ağda kapatıldı). "
+            "Artık tüm uygulamalar internete çıkabilmeli; işiniz bitince 'Değişiklikleri Geri Al' ile eski ayarlara dönebilirsiniz.",
             changed_backup=True,
         )
 
@@ -146,12 +235,13 @@ class SystemFixer:
         if not conn or snapshot.device_type != "wifi":
             return ActionResult(False, "Aktif bir Wi-Fi bağlantısı bulunamadı.")
 
+        selector = self._conn_selector(conn, snapshot.connection_uuid)
         rc, _out, err = run_cmd(
             [
                 "nmcli",
                 "connection",
                 "modify",
-                conn,
+                *selector,
                 "802-11-wireless.cloned-mac-address",
                 "permanent",
             ],
@@ -164,10 +254,11 @@ class SystemFixer:
             conn,
             "802-11-wireless.cloned-mac-address",
             snapshot.cloned_mac_setting or "",
+            conn_uuid=snapshot.connection_uuid,
         )
 
-        run_cmd(["nmcli", "connection", "down", conn], timeout=8.0)
-        rc2, _out2, err2 = run_cmd(["nmcli", "connection", "up", conn], timeout=12.0)
+        run_cmd(["nmcli", "connection", "down", *selector], timeout=8.0)
+        rc2, _out2, err2 = run_cmd(["nmcli", "connection", "up", *selector], timeout=12.0)
         if rc2 != 0:
             return ActionResult(
                 False,
@@ -186,16 +277,22 @@ class SystemFixer:
         if not conn:
             return ActionResult(False, "Aktif bağlantı bulunamadı.")
 
+        selector = self._conn_selector(conn, snapshot.connection_uuid)
         rc, _out, err = run_cmd(
-            ["nmcli", "connection", "modify", conn, "ipv6.method", "disabled"],
+            ["nmcli", "connection", "modify", *selector, "ipv6.method", "disabled"],
             timeout=5.0,
         )
         if rc != 0:
             return ActionResult(False, f"IPv6 kapatılamadı: {err}")
 
-        self._record_conn_original(conn, "ipv6.method", snapshot.ipv6_method or "auto")
+        self._record_conn_original(
+            conn,
+            "ipv6.method",
+            snapshot.ipv6_method or "auto",
+            conn_uuid=snapshot.connection_uuid,
+        )
 
-        rc2, _out2, err2 = run_cmd(["nmcli", "connection", "up", conn], timeout=12.0)
+        rc2, _out2, err2 = run_cmd(["nmcli", "connection", "up", *selector], timeout=12.0)
         if rc2 != 0:
             return ActionResult(
                 False,
@@ -224,7 +321,7 @@ class SystemFixer:
         errors: list[str] = []
 
         for vpn in nm_vpns:
-            rc, _out, err = run_cmd(["nmcli", "connection", "down", vpn.name], timeout=8.0)
+            rc, _out, err = run_cmd(["nmcli", "connection", "down", "id", vpn.name], timeout=8.0)
             if rc == 0:
                 stopped.append(vpn.name)
                 if vpn.name not in paused:
@@ -248,8 +345,9 @@ class SystemFixer:
         if not conn:
             return ActionResult(False, "Yenilenecek aktif bağlantı bulunamadı.")
 
-        run_cmd(["nmcli", "connection", "down", conn], timeout=8.0)
-        rc, _out, err = run_cmd(["nmcli", "connection", "up", conn], timeout=15.0)
+        selector = self._conn_selector(conn, snapshot.connection_uuid)
+        run_cmd(["nmcli", "connection", "down", *selector], timeout=8.0)
+        rc, _out, err = run_cmd(["nmcli", "connection", "up", *selector], timeout=15.0)
         if rc != 0:
             return ActionResult(False, f"Bağlantı yenilenemedi: {err}")
         return ActionResult(True, f"'{conn}' bağlantısı ve DHCP kiralaması yenilendi.")
@@ -298,6 +396,7 @@ class SystemFixer:
         """Geçici olarak değiştirilen tüm ağ ayarlarını ve duraklatılan VPN'leri geri yükler."""
         data = self._load_backup()
         conns: dict[str, dict[str, str]] = data.get("connections", {})
+        conn_uuids: dict[str, str] = data.get("connection_uuids", {})
         vpns: list[str] = data.get("paused_vpns", [])
 
         if not conns and not vpns:
@@ -309,21 +408,24 @@ class SystemFixer:
         for conn_name, props in list(conns.items()):
             if not props:
                 conns.pop(conn_name, None)
+                conn_uuids.pop(conn_name, None)
                 continue
-            cmd = ["nmcli", "connection", "modify", conn_name]
+            selector = self._conn_selector(conn_name, conn_uuids.get(conn_name, ""))
+            cmd = ["nmcli", "connection", "modify", *selector]
             for key, val in props.items():
                 cmd.extend([key, val])
             rc, _out, err = run_cmd(cmd, timeout=6.0)
             if rc == 0:
-                run_cmd(["nmcli", "connection", "up", conn_name], timeout=12.0)
+                run_cmd(["nmcli", "connection", "up", *selector], timeout=12.0)
                 restored_items.append(conn_name)
                 conns.pop(conn_name, None)
+                conn_uuids.pop(conn_name, None)
             else:
                 errors.append(f"{conn_name}: {err}")
 
         remaining_vpns: list[str] = []
         for vpn_name in vpns:
-            rc, _out, err = run_cmd(["nmcli", "connection", "up", vpn_name], timeout=12.0)
+            rc, _out, err = run_cmd(["nmcli", "connection", "up", "id", vpn_name], timeout=12.0)
             if rc == 0:
                 restored_items.append(f"VPN:{vpn_name}")
             else:
@@ -331,8 +433,16 @@ class SystemFixer:
                 errors.append(f"VPN {vpn_name}: {err}")
 
         data["connections"] = conns
+        if conn_uuids:
+            data["connection_uuids"] = conn_uuids
+        else:
+            data.pop("connection_uuids", None)
         data["paused_vpns"] = remaining_vpns
         self._save_backup(data)
+
+        if restored_items and shutil.which("resolvectl"):
+            run_cmd(["resolvectl", "flush-caches"], timeout=3.0)
+            run_cmd(["resolvectl", "reset-server-features"], timeout=3.0)
 
         if errors:
             return ActionResult(

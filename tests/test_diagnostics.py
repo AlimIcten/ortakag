@@ -120,7 +120,41 @@ class TestDiagnostics(unittest.TestCase):
         dns_issues = [i for i in issues if i.code == "CUSTOM_DNS_OVERRIDE"]
         self.assertEqual(len(dns_issues), 1)
         self.assertIn("1.1.1.1", dns_issues[0].title)
-        self.assertEqual(dns_issues[0].fix_id, "flush_dns")
+        self.assertEqual(dns_issues[0].fix_id, "enable_temp_dhcp_dns")
+
+    def test_online_with_broken_system_dns_raises_critical_issue_with_fix(self) -> None:
+        snap = NetworkSnapshot(
+            interface="wlan0",
+            device_type="wifi",
+            connection_name="Uskudar Wifi",
+            ipv4_address="172.20.51.74",
+            gateway="172.20.51.254",
+            dhcp_dns_servers=["172.20.51.254"],
+            active_dns_servers=["172.20.51.254"],
+            resolved=ResolvedInfo(
+                active=True,
+                dnssec="no/unsupported",
+                dns_over_tls="yes",
+                current_dns=["172.20.51.254", "1.1.1.1"],
+            ),
+            nm_connectivity_conf_present=True,
+        )
+        portal_res = PortalDetectionResult(
+            status=ConnectivityStatus.ONLINE,
+            reason="Captive portal geçildi ancak sistem DNS çalışmıyor.",
+            system_dns_ok=False,
+            system_dns_error="Temporary failure in name resolution",
+        )
+        issues = analyze_network(snap, portal_res)
+        codes = [i.code for i in issues]
+        self.assertIn("SYSTEM_DNS_BROKEN", codes)
+        self.assertNotIn("ONLINE_OK", codes)
+        sys_dns_issue = next(i for i in issues if i.code == "SYSTEM_DNS_BROKEN")
+        self.assertEqual(sys_dns_issue.severity, Severity.CRITICAL)
+        self.assertEqual(sys_dns_issue.fix_id, "enable_temp_dhcp_dns")
+
+        strict_issue = next(i for i in issues if i.code == "RESOLVED_STRICT_DNS")
+        self.assertEqual(strict_issue.fix_id, "enable_temp_dhcp_dns")
 
 
 if __name__ == "__main__":

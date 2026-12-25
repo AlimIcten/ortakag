@@ -67,9 +67,33 @@ class TestBrowserLauncher(unittest.TestCase):
         self.assertIn("--proxy-server=http://127.0.0.1:43210", args)
         self.assertIn("--ignore-certificate-errors", args)
         self.assertTrue(any("DnsOverHttps" in a for a in args))
-        self.assertEqual(args[-1], "http://neverssl.com/")
+        self.assertEqual(args[-2:], ["--", "http://neverssl.com/"])
 
         # Test sırasında oluşturulan geçici profil dizinini temizle
+        for a in args:
+            if a.startswith("--user-data-dir="):
+                shutil.rmtree(a.split("=", 1)[1], ignore_errors=True)
+
+    def test_launch_chromium_defaults_to_strict_tls_without_ignore_cert_flag(self) -> None:
+        captured: list[list[str]] = []
+
+        def fake_popen(args: list[str], **_kwargs):
+            captured.append(args)
+            return None
+
+        with (
+            patch(
+                "ortakag.core.browser_launcher.detect_available_external_browser",
+                return_value=("chromium", "/usr/bin/chromium"),
+            ),
+            patch("ortakag.core.browser_launcher.subprocess.Popen", side_effect=fake_popen),
+        ):
+            ok, _msg = launch_clean_external_browser("https://portal.example.com/")
+
+        self.assertTrue(ok)
+        args = captured[0]
+        self.assertNotIn("--ignore-certificate-errors", args)
+        self.assertEqual(args[-2:], ["--", "https://portal.example.com/"])
         for a in args:
             if a.startswith("--user-data-dir="):
                 shutil.rmtree(a.split("=", 1)[1], ignore_errors=True)
@@ -97,6 +121,7 @@ class TestBrowserLauncher(unittest.TestCase):
         self.assertTrue(ok)
         self.assertIn("firefox", msg)
         args = captured[0]
+        self.assertEqual(args[-2:], ["--", "http://portal.local/"])
         profile_idx = args.index("--profile") + 1
         profile_dir = Path(args[profile_idx])
         try:
@@ -138,6 +163,42 @@ class TestBrowserLauncher(unittest.TestCase):
         while created_dirs[0].exists() and time.monotonic() < deadline:
             time.sleep(0.02)
         self.assertFalse(created_dirs[0].exists())
+
+    def test_launch_xdg_open_passes_validated_http_url_without_double_dash(self) -> None:
+        captured: list[list[str]] = []
+
+        with (
+            patch(
+                "ortakag.core.browser_launcher.detect_available_external_browser",
+                return_value=("xdg", "/usr/bin/xdg-open"),
+            ),
+            patch(
+                "ortakag.core.browser_launcher.subprocess.Popen",
+                side_effect=lambda args, **_kw: captured.append(args),
+            ),
+        ):
+            ok, _msg = launch_clean_external_browser("http://portal.example.com/login")
+
+        self.assertTrue(ok)
+        self.assertEqual(captured, [["/usr/bin/xdg-open", "http://portal.example.com/login"]])
+
+    def test_launch_rejects_unsafe_urls_before_spawning_process(self) -> None:
+        unsafe_urls = [
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "--gpu-launcher=id",
+            "-P",
+            "http://example.com/\r\nInjected",
+            "http://example.com/\x00evil",
+            "",
+        ]
+        with patch("ortakag.core.browser_launcher.subprocess.Popen") as mock_popen:
+            for bad_url in unsafe_urls:
+                with self.subTest(bad_url=bad_url):
+                    ok, msg = launch_clean_external_browser(bad_url)
+                    self.assertFalse(ok)
+                    self.assertIn("reddedildi", msg)
+            mock_popen.assert_not_called()
 
 
 if __name__ == "__main__":

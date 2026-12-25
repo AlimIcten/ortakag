@@ -68,14 +68,35 @@ def analyze_network(
             )
         )
     elif portal_result.status == ConnectivityStatus.ONLINE:
-        issues.append(
-            DiagnosticIssue(
-                code="ONLINE_OK",
-                severity=Severity.OK,
-                title="İnternet bağlantısı aktif",
-                description="Çoklu bağlantı kontrolleri başarılı; ağa tam erişiminiz var.",
+        if portal_result.system_dns_ok is False:
+            err_detail = (
+                f" ({portal_result.system_dns_error})" if portal_result.system_dns_error else ""
             )
-        )
+            issues.append(
+                DiagnosticIssue(
+                    code="SYSTEM_DNS_BROKEN",
+                    severity=Severity.CRITICAL,
+                    title="İnternet sadece OrtakAğ tarayıcısında çalışıyor — sistem DNS engelli",
+                    description=(
+                        "Captive portal girişi tamamlandı ve Wi-Fi DHCP DNS çalışıyor; ancak "
+                        f"sistem DNS çözümlemesi başarısız oldu{err_detail}. "
+                        "Bu nedenle normal tarayıcınız ve diğer uygulamalar (ör. Antigravity, "
+                        "terminal) internete çıkamıyor. Bu ağ için DNS-over-TLS/özel DNS'i "
+                        "geçici olarak kapatıp yerel DHCP DNS'e geçerek tüm uygulamaları düzeltebilirsiniz."
+                    ),
+                    fix_id="enable_temp_dhcp_dns" if snapshot.connection_name else "",
+                    fix_label="Sistem DNS'ini Bu Ağ İçin Düzelt" if snapshot.connection_name else "",
+                )
+            )
+        else:
+            issues.append(
+                DiagnosticIssue(
+                    code="ONLINE_OK",
+                    severity=Severity.OK,
+                    title="İnternet bağlantısı aktif",
+                    description="Çoklu bağlantı kontrolleri başarılı; ağa tam erişiminiz var.",
+                )
+            )
     else:
         issues.append(
             DiagnosticIssue(
@@ -134,7 +155,7 @@ def analyze_network(
                 fix_label="Geçici DHCP DNS Modunu Aç",
             )
         )
-    elif system_public_dns:
+    elif system_public_dns and "~." not in snapshot.ipv4_dns_search:
         dns_txt = ", ".join(system_public_dns)
         issues.append(
             DiagnosticIssue(
@@ -143,18 +164,29 @@ def analyze_network(
                 title=f"Sistem genelinde harici DNS etkin ({dns_txt})",
                 description=(
                     "systemd-resolved veya /etc/resolv.conf üzerinde kamusal DNS sunucusu tanımlı. "
-                    "Normal tarayıcılar captive portal yönlendirmesini kaçırabilir; OrtakAğ'ın "
-                    "yerel DHCP-DNS proxy'si bu engeli sistem ayarlarınızı bozmadan aşar."
+                    "Ortak ağlar harici DNS'i engellediğinde normal tarayıcı ve diğer uygulamalar "
+                    "internete çıkamayabilir. Bu Wi-Fi bağlantısı için yerel DHCP DNS yönlendirmesini "
+                    "açabilirsiniz (/etc/systemd/resolved.conf değiştirilmez)."
                 ),
-                fix_id="flush_dns" if snapshot.resolved.active else "",
-                fix_label="DNS Önbelleğini Temizle" if snapshot.resolved.active else "",
+                fix_id=(
+                    "enable_temp_dhcp_dns"
+                    if snapshot.connection_name
+                    else ("flush_dns" if snapshot.resolved.active else "")
+                ),
+                fix_label=(
+                    "Bu Ağda DHCP DNS'e Geç"
+                    if snapshot.connection_name
+                    else ("DNS Önbelleğini Temizle" if snapshot.resolved.active else "")
+                ),
             )
         )
 
     # 4. systemd-resolved DNSSEC / DNSOverTLS kontrolü
     if snapshot.resolved.active:
-        dnssec_strict = snapshot.resolved.dnssec.lower() in ("yes", "true", "strict")
-        dot_strict = snapshot.resolved.dns_over_tls.lower() in ("yes", "true", "strict")
+        dnssec_val = snapshot.resolved.dnssec.lower()
+        dot_val = snapshot.resolved.dns_over_tls.lower()
+        dnssec_strict = dnssec_val in ("yes", "true", "strict") or dnssec_val.startswith("yes/")
+        dot_strict = dot_val in ("yes", "true", "strict")
         if dnssec_strict or dot_strict:
             flags = []
             if dnssec_strict:
@@ -167,12 +199,17 @@ def analyze_network(
                     severity=Severity.WARNING,
                     title=f"systemd-resolved katı güvenlik modu etkin ({', '.join(flags)})",
                     description=(
-                        "Captive portallar sahte DNS yanıtı döndürdüğü için katı DNSSEC veya "
-                        "DNS-over-TLS normal tarayıcılarda portal sayfasının hiç yüklenmemesine yol açar. "
-                        "OrtakAğ'ın dahili DHCP-DNS tarayıcısı bu engeli sistem ayarlarınızı bozmadan aşar."
+                        "Ortak Wi-Fi yönlendiricileri DNS-over-TLS (port 853) desteklemez ve çoğu "
+                        "belediye/kafe/kampüs ağı port 853'ü engeller. Bu mod açıkken portal geçilse "
+                        "bile normal tarayıcı ve diğer uygulamalar DNS çözümleyemez. "
+                        "Bu Wi-Fi profili için geçici olarak kapatabilirsiniz."
                     ),
-                    fix_id="flush_dns",
-                    fix_label="DNS Önbelleğini Temizle",
+                    fix_id="enable_temp_dhcp_dns" if snapshot.connection_name else "flush_dns",
+                    fix_label=(
+                        "Bu Ağda DoT/DNSSEC Kapat (DHCP DNS)"
+                        if snapshot.connection_name
+                        else "DNS Önbelleğini Temizle"
+                    ),
                 )
             )
 
